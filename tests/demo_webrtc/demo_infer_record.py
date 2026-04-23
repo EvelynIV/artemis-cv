@@ -13,6 +13,7 @@ from pathlib import Path
 import cv2
 import grpc
 from aiortc import RTCPeerConnection, RTCSessionDescription
+from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -107,6 +108,17 @@ def create_video_writer(output_path: Path, fps: float, width: int, height: int):
     return writer
 
 
+def get_video_frame_count(video_path: Path) -> int | None:
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        if not capture.isOpened():
+            return None
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        return frame_count if frame_count > 0 else None
+    finally:
+        capture.release()
+
+
 async def run_record_client(
     server_addr: str,
     video_path: Path,
@@ -118,7 +130,7 @@ async def run_record_client(
     channel = grpc.aio.insecure_channel(server_addr)
     stub = pb2_grpc.WebRtcDetectorEngineStub(channel)
 
-    print(f"Connecting to {server_addr} ...")
+    tqdm.write(f"Connecting to {server_addr} ...")
     reply = await stub.CreateStream(
         pb2.CreateStreamRequest(
             config=common_pb2.StreamConfig(
@@ -128,7 +140,7 @@ async def run_record_client(
         )
     )
     stream_id = reply.stream_id
-    print(f"Stream created: {stream_id}")
+    tqdm.write(f"Stream created: {stream_id}")
 
     pc = RTCPeerConnection()
     display_player = VideoDisplayPlayer(video_path=video_path, loop=False)
@@ -156,7 +168,7 @@ async def run_record_client(
             ),
         )
     )
-    print("WebRTC connected; recording annotated output ...")
+    tqdm.write("WebRTC connected; recording annotated output ...")
     display_player.start()
 
     detection_by_sync_id: OrderedDict[int, pb2.StreamDetectionsReply] = OrderedDict()
@@ -183,12 +195,15 @@ async def run_record_client(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"Detection stream ended: {exc}")
+            tqdm.write(f"Detection stream ended: {exc}")
 
     det_task = asyncio.ensure_future(recv_detections())
     stop_event = threading.Event()
     error: list[BaseException] = []
     written = 0
+    total_frames = get_video_frame_count(video_path)
+    if max_frames is not None:
+        total_frames = min(max_frames, total_frames) if total_frames else max_frames
 
     def record_loop():
         nonlocal written
@@ -196,83 +211,88 @@ async def run_record_client(
         writer = None
 
         try:
-            while not stop_event.is_set():
-                try:
-                    img, frame_index, pts_ms, queued_at = (
-                        display_player.display_queue.get(timeout=0.05)
-                    )
-                    pending_frames[pts_ms] = (img, frame_index, queued_at)
-                    while len(pending_frames) > MAX_PENDING_FRAMES:
-                        pending_frames.popitem(last=False)
-                except queue.Empty:
-                    pass
-
-                while True:
+            with tqdm(
+                total=total_frames,
+                desc="Recording",
+                unit="frame",
+                dynamic_ncols=True,
+            ) as progress:
+                while not stop_event.is_set():
                     try:
                         img, frame_index, pts_ms, queued_at = (
-                            display_player.display_queue.get_nowait()
+                            display_player.display_queue.get(timeout=0.05)
                         )
                         pending_frames[pts_ms] = (img, frame_index, queued_at)
                         while len(pending_frames) > MAX_PENDING_FRAMES:
                             pending_frames.popitem(last=False)
                     except queue.Empty:
+                        pass
+
+                    while True:
+                        try:
+                            img, frame_index, pts_ms, queued_at = (
+                                display_player.display_queue.get_nowait()
+                            )
+                            pending_frames[pts_ms] = (img, frame_index, queued_at)
+                            while len(pending_frames) > MAX_PENDING_FRAMES:
+                                pending_frames.popitem(last=False)
+                        except queue.Empty:
+                            break
+
+                    source_done = (
+                        display_player._thread is not None
+                        and not display_player._thread.is_alive()
+                    )
+                    if not pending_frames:
+                        if source_done:
+                            break
+                        continue
+
+                    sync_id, (img, display_frame_index, queued_at) = next(
+                        iter(pending_frames.items())
+                    )
+
+                    with det_lock:
+                        det_reply = pop_detection(sync_id)
+                        fallback_reply = latest_detection
+                        fallback_age = time.monotonic() - latest_detection_at
+
+                    waited = time.monotonic() - queued_at
+                    if det_reply is None and waited < SYNC_WAIT_SECONDS and not source_done:
+                        continue
+
+                    pending_frames.pop(sync_id, None)
+
+                    display_reply = det_reply
+                    using_fallback = False
+                    if (
+                        display_reply is None
+                        and fallback_reply is not None
+                        and fallback_reply.detections
+                        and fallback_age <= LATEST_DETECTION_HOLD_SECONDS
+                    ):
+                        display_reply = fallback_reply
+                        using_fallback = True
+
+                    draw_detection_overlay(
+                        img=img,
+                        sync_id=sync_id,
+                        display_frame_index=display_frame_index,
+                        waited=waited,
+                        display_reply=display_reply,
+                        using_fallback=using_fallback,
+                    )
+
+                    if writer is None:
+                        height, width = img.shape[:2]
+                        fps = display_player.source.fps / max(1, frame_downsample)
+                        writer = create_video_writer(output_path, fps, width, height)
+
+                    writer.write(img)
+                    written += 1
+                    progress.update(1)
+                    if max_frames is not None and written >= max_frames:
                         break
-
-                source_done = (
-                    display_player._thread is not None
-                    and not display_player._thread.is_alive()
-                )
-                if not pending_frames:
-                    if source_done:
-                        break
-                    continue
-
-                sync_id, (img, display_frame_index, queued_at) = next(
-                    iter(pending_frames.items())
-                )
-
-                with det_lock:
-                    det_reply = pop_detection(sync_id)
-                    fallback_reply = latest_detection
-                    fallback_age = time.monotonic() - latest_detection_at
-
-                waited = time.monotonic() - queued_at
-                if det_reply is None and waited < SYNC_WAIT_SECONDS and not source_done:
-                    continue
-
-                pending_frames.pop(sync_id, None)
-
-                display_reply = det_reply
-                using_fallback = False
-                if (
-                    display_reply is None
-                    and fallback_reply is not None
-                    and fallback_reply.detections
-                    and fallback_age <= LATEST_DETECTION_HOLD_SECONDS
-                ):
-                    display_reply = fallback_reply
-                    using_fallback = True
-
-                draw_detection_overlay(
-                    img=img,
-                    sync_id=sync_id,
-                    display_frame_index=display_frame_index,
-                    waited=waited,
-                    display_reply=display_reply,
-                    using_fallback=using_fallback,
-                )
-
-                if writer is None:
-                    height, width = img.shape[:2]
-                    fps = display_player.source.fps / max(1, frame_downsample)
-                    writer = create_video_writer(output_path, fps, width, height)
-
-                writer.write(img)
-                written += 1
-                if written % 50 == 0:
-                    print(f"recorded {written} frames")
-                if max_frames is not None and written >= max_frames:
-                    break
         except BaseException as exc:
             error.append(exc)
             stop_event.set()
@@ -289,7 +309,7 @@ async def run_record_client(
             if error:
                 raise error[0]
     except KeyboardInterrupt:
-        print("Interrupted; closing recorder ...")
+        tqdm.write("Interrupted; closing recorder ...")
     finally:
         stop_event.set()
         det_task.cancel()
@@ -303,8 +323,8 @@ async def run_record_client(
 
     if error:
         raise error[0]
-    print(f"saved video: {output_path}")
-    print(f"frames: {written}")
+    tqdm.write(f"saved video: {output_path}")
+    tqdm.write(f"frames: {written}")
 
 
 def main() -> None:
