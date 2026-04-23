@@ -13,6 +13,7 @@ from pathlib import Path
 import cv2
 import grpc
 from aiortc import RTCPeerConnection, RTCSessionDescription
+from av import VideoFrame
 from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +37,79 @@ from tests.demo_webrtc.demo_infer_client import (
 )
 
 DEFAULT_OUTPUT_PATH = ROOT / "data-bin" / "output" / "webrtc_infer_record.mp4"
+SEND_SPEED = 4.0
+
+
+class FastVideoFileTrack(VideoFileTrack):
+    """按倍速发送本地视频帧，保留原始 frame pts 便于服务端按视频时间同步。"""
+
+    def __init__(
+        self,
+        video_path: Path,
+        loop: bool = True,
+        frame_downsample: int = 1,
+        speed: float = 1.0,
+    ):
+        super().__init__(
+            video_path=video_path,
+            loop=loop,
+            frame_downsample=frame_downsample,
+        )
+        self.speed = max(0.01, speed)
+
+    async def recv(self) -> VideoFrame:
+        source_frame_index = self._send_index * self.frame_downsample
+        target = self._start + source_frame_index / (self.source.fps * self.speed)
+        wait = target - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        bgr = None
+        frame_index = 0
+        for _ in range(self.frame_downsample):
+            bgr, frame_index, _ = self.source.read_next()
+
+        self._send_index += 1
+        frame = VideoFrame.from_ndarray(bgr, format="bgr24")
+        frame.pts = frame_index
+        frame.time_base = self.source.time_base
+        return frame
+
+
+class FastVideoDisplayPlayer(VideoDisplayPlayer):
+    """按倍速读取本地显示帧，让录制端和 WebRTC 发送端保持同一墙钟速度。"""
+
+    def __init__(self, video_path: Path, loop: bool = True, speed: float = 1.0):
+        super().__init__(video_path=video_path, loop=loop)
+        self.speed = max(0.01, speed)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                img, frame_index, pts_ms = self.source.read_next()
+            except EOFError:
+                break
+
+            target = self._start + frame_index / (self.source.fps * self.speed)
+            wait = target - time.time()
+            if wait > 0:
+                time.sleep(wait)
+
+            try:
+                self.display_queue.put_nowait(
+                    (img, frame_index, pts_ms, time.monotonic())
+                )
+            except queue.Full:
+                try:
+                    self.display_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.display_queue.put_nowait(
+                        (img, frame_index, pts_ms, time.monotonic())
+                    )
+                except queue.Full:
+                    pass
 
 
 def draw_detection_overlay(
@@ -125,6 +199,7 @@ async def run_record_client(
     output_path: Path,
     score_threshold: float,
     frame_downsample: int,
+    speed: float,
     max_frames: int | None,
 ) -> None:
     channel = grpc.aio.insecure_channel(server_addr)
@@ -143,11 +218,16 @@ async def run_record_client(
     tqdm.write(f"Stream created: {stream_id}")
 
     pc = RTCPeerConnection()
-    display_player = VideoDisplayPlayer(video_path=video_path, loop=False)
-    video_track = VideoFileTrack(
+    display_player = FastVideoDisplayPlayer(
+        video_path=video_path,
+        loop=False,
+        speed=speed,
+    )
+    video_track = FastVideoFileTrack(
         video_path=video_path,
         loop=False,
         frame_downsample=frame_downsample,
+        speed=speed,
     )
     pc.addTrack(video_track)
 
@@ -168,7 +248,9 @@ async def run_record_client(
             ),
         )
     )
-    tqdm.write("WebRTC connected; recording annotated output ...")
+    tqdm.write(
+        f"WebRTC connected; recording annotated output at {speed:.2f}x send speed ..."
+    )
     display_player.start()
 
     detection_by_sync_id: OrderedDict[int, pb2.StreamDetectionsReply] = OrderedDict()
@@ -350,6 +432,12 @@ def main() -> None:
         help="WebRTC 推理侧抽帧间隔",
     )
     parser.add_argument(
+        "--speed",
+        type=float,
+        default=SEND_SPEED,
+        help="发送和录盘读取倍速；输出视频 fps 保持原视频速度",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=None,
@@ -364,6 +452,7 @@ def main() -> None:
             output_path=args.output,
             score_threshold=args.score_threshold,
             frame_downsample=max(1, args.frame_downsample),
+            speed=max(0.01, args.speed),
             max_frames=args.max_frames,
         )
     )
