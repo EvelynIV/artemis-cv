@@ -1,7 +1,6 @@
 # ---> Python
 
 data-bin/
-model-bin/
 outputs/
 wandb/
 tmp_workspace/

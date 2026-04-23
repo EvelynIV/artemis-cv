@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2
 import grpc
+import av
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from av import VideoFrame
 from tqdm import tqdm
@@ -38,6 +39,7 @@ from tests.demo_webrtc.demo_infer_client import (
 
 DEFAULT_OUTPUT_PATH = ROOT / "data-bin" / "output" / "webrtc_infer_record.mp4"
 SEND_SPEED = 4.0
+VIDEO_CODEC = "libx264"
 
 
 class FastVideoFileTrack(VideoFileTrack):
@@ -173,13 +175,57 @@ def draw_detection_overlay(
     )
 
 
-def create_video_writer(output_path: Path, fps: float, width: int, height: int):
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
-    if not writer.isOpened():
-        raise RuntimeError(f"Failed to create video writer: {output_path}")
-    return writer
+class H264VideoWriter:
+    def __init__(
+        self,
+        output_path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        codec: str = VIDEO_CODEC,
+    ) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        self.container = av.open(str(output_path), mode="w")
+        self.stream = self.container.add_stream(codec, rate=max(1, round(fps)))
+        self.stream.width = width
+        self.stream.height = height
+        self.stream.pix_fmt = "yuv420p"
+        self._closed = False
+
+    def write(self, bgr) -> None:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        frame = VideoFrame.from_ndarray(rgb, format="rgb24")
+        for packet in self.stream.encode(frame):
+            self.container.mux(packet)
+
+    def release(self) -> None:
+        if self._closed:
+            return
+        for packet in self.stream.encode():
+            self.container.mux(packet)
+        self.container.close()
+        self._closed = True
+
+
+def create_video_writer(
+    output_path: Path,
+    fps: float,
+    width: int,
+    height: int,
+    codec: str,
+) -> H264VideoWriter:
+    try:
+        return H264VideoWriter(
+            output_path=output_path,
+            fps=fps,
+            width=width,
+            height=height,
+            codec=codec,
+        )
+    except av.AVError as exc:
+        raise RuntimeError(
+            f"Failed to create {codec} video writer for {output_path}"
+        ) from exc
 
 
 def get_video_frame_count(video_path: Path) -> int | None:
@@ -200,6 +246,7 @@ async def run_record_client(
     score_threshold: float,
     frame_downsample: int,
     speed: float,
+    codec: str,
     max_frames: int | None,
 ) -> None:
     channel = grpc.aio.insecure_channel(server_addr)
@@ -368,7 +415,13 @@ async def run_record_client(
                     if writer is None:
                         height, width = img.shape[:2]
                         fps = display_player.source.fps / max(1, frame_downsample)
-                        writer = create_video_writer(output_path, fps, width, height)
+                        writer = create_video_writer(
+                            output_path=output_path,
+                            fps=fps,
+                            width=width,
+                            height=height,
+                            codec=codec,
+                        )
 
                     writer.write(img)
                     written += 1
@@ -438,6 +491,11 @@ def main() -> None:
         help="发送和录盘读取倍速；输出视频 fps 保持原视频速度",
     )
     parser.add_argument(
+        "--codec",
+        default=VIDEO_CODEC,
+        help="输出视频编码器；默认 libx264(H.264)",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=None,
@@ -453,6 +511,7 @@ def main() -> None:
             score_threshold=args.score_threshold,
             frame_downsample=max(1, args.frame_downsample),
             speed=max(0.01, args.speed),
+            codec=args.codec,
             max_frames=args.max_frames,
         )
     )
