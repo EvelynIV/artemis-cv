@@ -9,9 +9,7 @@ from artemis_cv.protos.detector import webrtc_detector_pb2_grpc as pb2_grpc
 from artemis_cv.servicers.webrtc_servicer import WebRtcDetectorServicer
 
 app = typer.Typer(name="artimes-cv")
-DEFAULT_MODEL_DIR = (
-    Path(__file__).resolve().parents[3] / "model-bin" / "artimes-yolov8n-260323-1629"
-)
+DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[3] / "model-bin" / "best.pt"
 
 
 @app.command()
@@ -29,7 +27,7 @@ def serve(
     model_dir: str = typer.Option(
         str(DEFAULT_MODEL_DIR),
         envvar="ARTEMIS_CV_MODEL_DIR",
-        help="YOLO 模型目录",
+        help="YOLO checkpoint 路径",
     ),
     device: str = typer.Option(
         "cpu",

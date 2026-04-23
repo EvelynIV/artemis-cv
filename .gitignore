@@ -4,6 +4,7 @@ data-bin/
 model-bin/
 outputs/
 wandb/
+tmp/
 tmp_workspace/
 tmp-workspace/
 .hydra

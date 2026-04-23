@@ -1,15 +1,103 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterable, Sequence
 
 import cv2
 import numpy as np
 import torch
-from transformers import AutoModel
+import torch.nn as nn
+
+
+class ConvBNAct(nn.Module):
+    def __init__(self, c1: int, c2: int, k: int = 3, s: int = 1) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(c1, c2, k, s, k // 2, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.bn(self.conv(x)))
+
+
+class PointHead(nn.Module):
+    """Per scale output: 1 heatmap logit + 2 offset channels."""
+
+    def __init__(self, channels: Iterable[int]) -> None:
+        super().__init__()
+        self.branches = nn.ModuleList(
+            [
+                nn.Sequential(
+                    ConvBNAct(c, c, 3, 1),
+                    nn.Conv2d(c, 3, kernel_size=1, stride=1, padding=0),
+                )
+                for c in channels
+            ]
+        )
+
+    def forward(
+        self, features: Sequence[torch.Tensor]
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        outputs = []
+        for feature, branch in zip(features, self.branches):
+            pred = branch(feature)
+            outputs.append((pred[:, :1], pred[:, 1:3]))
+        return outputs
+
+
+class YOLOv8CenterPoint(nn.Module):
+    """Reuse a pretrained YOLOv8 backbone/neck and replace detect head with point head."""
+
+    def __init__(self, weights: str | Path) -> None:
+        super().__init__()
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:
+            raise ImportError(
+                "This model requires `ultralytics`. Install it with "
+                "`pip install ultralytics`."
+            ) from exc
+
+        base_model = YOLO(str(weights)).model
+        self.backbone_neck = base_model.model
+        self.save = list(base_model.save)
+        self.names = {0: "center"}
+
+        detect = self.backbone_neck[-1]
+        channels = [branch[0].conv.in_channels for branch in detect.cv2]
+        self.head = PointHead(channels)
+        self.strides = tuple(int(s) for s in detect.stride.tolist())
+
+    def _forward_backbone_neck(self, x: torch.Tensor) -> list[torch.Tensor]:
+        outputs = []
+        features = None
+
+        for module in self.backbone_neck:
+            if module.f != -1:
+                if isinstance(module.f, int):
+                    module_input = outputs[module.f]
+                else:
+                    module_input = [x if src == -1 else outputs[src] for src in module.f]
+            else:
+                module_input = x
+
+            if module is self.backbone_neck[-1]:
+                features = module_input if isinstance(module_input, list) else [module_input]
+                break
+
+            x = module(module_input)
+            outputs.append(x if module.i in self.save else None)
+
+        if features is None:
+            raise RuntimeError("Failed to collect backbone/neck features from YOLOv8.")
+        return features
+
+    def forward(self, x: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        return self.head(self._forward_backbone_neck(x))
 
 
 class YoloPointInferencer:
-    """基于 YOLOv8 CenterPoint 的单点推理器。"""
+    """基于 YOLOv8 CenterPoint checkpoint 的单点推理器。"""
 
     DEFAULT_IMGSZ = 640
     DEFAULT_PAD_VALUE = 114
@@ -20,12 +108,36 @@ class YoloPointInferencer:
         device: str | torch.device = "cpu",
         imgsz: int = DEFAULT_IMGSZ,
     ) -> None:
-        self.imgsz = imgsz
         self.device = torch.device(device)
+        self.checkpoint_path = Path(model_dir)
 
-        self.model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True)
-        self.model.to(self.device)
+        checkpoint = torch.load(self.checkpoint_path, map_location=self.device)
+        if not isinstance(checkpoint, dict) or "model_state" not in checkpoint:
+            raise ValueError(
+                f"Checkpoint must be a dict containing 'model_state': {self.checkpoint_path}"
+            )
+
+        ckpt_config = checkpoint.get("config", {})
+        self.imgsz = int(ckpt_config.get("img_size", imgsz))
+        pretrained = self._resolve_pretrained_path(ckpt_config.get("pretrained"))
+
+        self.model = YOLOv8CenterPoint(weights=pretrained).to(self.device)
+        self.model.load_state_dict(checkpoint["model_state"])
         self.model.eval()
+
+    def _resolve_pretrained_path(self, configured_path: str | None) -> Path:
+        if configured_path:
+            pretrained = Path(configured_path)
+            if pretrained.is_absolute() or pretrained.exists():
+                return pretrained
+
+            checkpoint_relative = self.checkpoint_path.parent / pretrained
+            if checkpoint_relative.exists():
+                return checkpoint_relative
+
+            return pretrained
+
+        return self.checkpoint_path.parent / "yolov8n.pt"
 
     # ------------------------------------------------------------------
     # 图像预处理
@@ -51,7 +163,7 @@ class YoloPointInferencer:
     def _preprocess(
         self, bgr: np.ndarray
     ) -> tuple[torch.Tensor, float, int, int, int, int]:
-        """BGR → letterbox RGB 张量，同时返回还原坐标所需的元信息。"""
+        """BGR -> letterbox RGB 张量，同时返回还原坐标所需的元信息。"""
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         canvas, scale, pad_w, pad_h, orig_w, orig_h = self._letterbox(rgb)
         tensor = (
@@ -59,6 +171,7 @@ class YoloPointInferencer:
                 np.transpose(canvas.astype(np.float32) / 255.0, (2, 0, 1))
             )
             .unsqueeze(0)
+            .float()
             .to(self.device)
         )
         return tensor, scale, pad_w, pad_h, orig_w, orig_h
@@ -70,9 +183,9 @@ class YoloPointInferencer:
     @staticmethod
     @torch.no_grad()
     def _decode_single_point(
-        outputs,
+        outputs: Sequence[tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """从多尺度热图输出中解码最优点，返回归一化坐标与置信度。"""
+        """从多尺度热图输出中解码最优点，返回 letterbox 归一化坐标与置信度。"""
         best_points: list[torch.Tensor] = []
         best_scores: list[torch.Tensor] = []
 
@@ -104,7 +217,7 @@ class YoloPointInferencer:
 
     def _postprocess(
         self,
-        outputs,
+        outputs: Sequence[tuple[torch.Tensor, torch.Tensor]],
         scale: float,
         pad_w: int,
         pad_h: int,
@@ -118,8 +231,10 @@ class YoloPointInferencer:
         ny_lb = float(pred_points[0, 1])
         score = float(pred_scores[0])
 
-        px = (nx_lb * self.imgsz - pad_w) / (orig_w * scale) * orig_w
-        py = (ny_lb * self.imgsz - pad_h) / (orig_h * scale) * orig_h
+        px = (nx_lb * self.imgsz - pad_w) / scale
+        py = (ny_lb * self.imgsz - pad_h) / scale
+        px = float(np.clip(px, 0.0, orig_w - 1.0))
+        py = float(np.clip(py, 0.0, orig_h - 1.0))
         return px, py, score
 
     # ------------------------------------------------------------------
@@ -137,7 +252,7 @@ class YoloPointInferencer:
             (px, py, score) — 预测点在原图中的像素坐标及置信度。
         """
         tensor, scale, pad_w, pad_h, orig_w, orig_h = self._preprocess(bgr)
-        outputs = self.model(pixel_values=tensor)
+        outputs = self.model(tensor)
         return self._postprocess(outputs, scale, pad_w, pad_h, orig_w, orig_h)
 
     @torch.no_grad()
@@ -145,4 +260,4 @@ class YoloPointInferencer:
         """对单张 BGR 图像进行推理，返回 (nx, ny, score)（归一化坐标 0~1）。"""
         px, py, score = self.infer(bgr)
         h, w = bgr.shape[:2]
-        return px / w, py / h, score
+        return px / w if w else 0.0, py / h if h else 0.0, score
